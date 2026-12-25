@@ -1,27 +1,40 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { CreateServiceInput, Service, ServiceStatus } from '@shared/types';
+import type { CreateServiceInput, Incident, Service, ServiceStatus } from '@shared/types';
 import { copy, formatRelativeTime } from '../i18n';
 import type { Lang } from '../i18n';
+import { SegmentedControl } from './SegmentedControl';
 import { Sparkline } from './Sparkline';
 
 interface ServiceGridProps {
   services: Service[];
+  incidents: Incident[];
   lang: Lang;
   probingId: string | null;
   onProbe: (service: Service) => Promise<void>;
   onAdd: (input: CreateServiceInput) => Promise<void>;
   onDelete: (service: Service) => Promise<void>;
+  onJumpIncident: (incidentId: string) => void;
 }
 
 type FilterValue = 'all' | ServiceStatus;
 
-export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelete }: ServiceGridProps) {
+export function ServiceGrid({
+  services,
+  incidents,
+  lang,
+  probingId,
+  onProbe,
+  onAdd,
+  onDelete,
+  onJumpIncident,
+}: ServiceGridProps) {
   const t = copy[lang];
   const [filter, setFilter] = useState<FilterValue>('all');
   const [query, setQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [modalOpen, setModalOpen] = useState(false);
+  const [modalMounted, setModalMounted] = useState(false);
+  const [modalClosing, setModalClosing] = useState(false);
 
   const [name, setName] = useState('');
   const [region, setRegion] = useState('eu-central-1');
@@ -30,20 +43,43 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const openModal = () => {
+    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+    setModalClosing(false);
+    setModalMounted(true);
+  };
+
+  const closeModal = useCallback(() => {
+    setModalClosing(true);
+    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = window.setTimeout(() => {
+      setModalMounted(false);
+      setModalClosing(false);
+      setFormError(null);
+    }, 170);
+  }, []);
 
   useEffect(() => {
-    if (!modalOpen) return;
+    return () => {
+      if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!modalMounted) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModalOpen(false);
+      if (e.key === 'Escape') closeModal();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [modalOpen]);
+  }, [modalMounted, closeModal]);
 
   useEffect(() => {
     if (!confirmDeleteId) return;
-    const timer = setTimeout(() => setConfirmDeleteId(null), 3500);
-    return () => clearTimeout(timer);
+    const timer = window.setTimeout(() => setConfirmDeleteId(null), 3500);
+    return () => window.clearTimeout(timer);
   }, [confirmDeleteId]);
 
   const counts = {
@@ -63,6 +99,15 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
       svc.endpoint.toLowerCase().includes(normalizedQuery)
     );
   });
+
+  const activeIncidentByService = new Map<string, Incident>();
+  for (const inc of incidents) {
+    if (inc.status === 'resolved') continue;
+    const existing = activeIncidentByService.get(inc.serviceId);
+    if (!existing || (existing.status !== 'open' && inc.status === 'open')) {
+      activeIncidentByService.set(inc.serviceId, inc);
+    }
+  }
 
   const statusLabel = (status: ServiceStatus) =>
     status === 'operational' ? t.statusOperational : status === 'degraded' ? t.statusDegraded : t.statusOutage;
@@ -88,7 +133,7 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
       setEndpoint('');
       setProbeUrl('');
       setDescription('');
-      setModalOpen(false);
+      closeModal();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : t.errGeneric);
     } finally {
@@ -103,6 +148,8 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
     { id: 'outage', label: t.statusOutage, count: counts.outage },
   ];
 
+  const hasFilters = filter !== 'all' || normalizedQuery.length > 0;
+
   return (
     <section className="section" aria-labelledby="services-heading">
       <div className="section-header">
@@ -114,21 +161,12 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
         </div>
 
         <div className="toolbar">
-          <div className="filter-group" role="tablist" aria-label="Service status filter">
-            {filters.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={filter === item.id}
-                className={`filter-pill ${filter === item.id ? 'is-active' : ''}`}
-                onClick={() => setFilter(item.id)}
-              >
-                <span>{item.label}</span>
-                <span className="filter-count">{item.count}</span>
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            options={filters}
+            value={filter}
+            onChange={setFilter}
+            ariaLabel="Service status filter"
+          />
           <input
             type="search"
             className="search-input"
@@ -137,7 +175,7 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
             placeholder={t.searchPlaceholder}
             aria-label={t.searchPlaceholder}
           />
-          <button type="button" className="btn-primary" onClick={() => setModalOpen(true)}>
+          <button type="button" className="btn-primary" onClick={openModal}>
             <span aria-hidden="true">+</span>
             <span>{t.addService}</span>
           </button>
@@ -145,27 +183,55 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
       </div>
 
       {visible.length === 0 ? (
-        <div className="empty-state">{t.noServicesMatch}</div>
+        <div className="empty-state">
+          <p>{t.noServicesMatch}</p>
+          {hasFilters && (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => {
+                setFilter('all');
+                setQuery('');
+              }}
+            >
+              {t.clearFilters}
+            </button>
+          )}
+        </div>
       ) : (
         <div className="service-grid">
           {visible.map((svc, idx) => {
             const isProbing = probingId === svc.id;
             const isConfirming = confirmDeleteId === svc.id;
+            const linkedInc = activeIncidentByService.get(svc.id);
             return (
               <article
                 key={svc.id}
-                className={`service-card ${svc.status === 'degraded' ? 'is-degraded' : ''} ${svc.status === 'outage' ? 'is-outage' : ''}`}
-                style={{ animationDelay: `${Math.min(idx, 6) * 25}ms` }}
+                className={`service-card is-${svc.status}`}
+                style={{ animationDelay: `${Math.min(idx, 7) * 32}ms` }}
               >
                 <div className="service-top">
                   <div style={{ minWidth: 0 }}>
                     <h3 className="service-name">{svc.name}</h3>
                     <div className="service-meta">
                       <span className="region-chip">{svc.region}</span>
+                      {linkedInc && (
+                        <button
+                          type="button"
+                          className={`linked-inc-chip is-${linkedInc.status}`}
+                          onClick={() => onJumpIncident(linkedInc.id)}
+                          title={linkedInc.title}
+                        >
+                          {linkedInc.id}
+                        </button>
+                      )}
                     </div>
                   </div>
                   <span className={`status-badge is-${svc.status}`}>
-                    <span className={`status-dot ${svc.status !== 'operational' ? 'is-pulse' : ''}`} />
+                    <span
+                      className={`status-glyph is-${svc.status} ${svc.status !== 'operational' ? 'is-pulse' : ''}`}
+                      aria-hidden="true"
+                    />
                     {statusLabel(svc.status)}
                   </span>
                 </div>
@@ -177,19 +243,19 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
                 <div className="service-stats">
                   <div className="stat-item">
                     <span className="stat-label">{t.latency}</span>
-                    <span className="stat-val">{svc.latencyMs}ms</span>
+                    <span className="stat-val tabular">{svc.latencyMs}ms</span>
                   </div>
                   <div className="stat-item">
                     <span className="stat-label">{t.p95}</span>
-                    <span className="stat-val">{svc.p95Ms}ms</span>
+                    <span className="stat-val tabular">{svc.p95Ms}ms</span>
                   </div>
                   <div className="stat-item">
                     <span className="stat-label">{t.uptime}</span>
-                    <span className="stat-val">{svc.uptimePct.toFixed(2)}%</span>
+                    <span className="stat-val tabular">{svc.uptimePct.toFixed(2)}%</span>
                   </div>
                   <div className="stat-item">
                     <span className="stat-label">{t.errRate}</span>
-                    <span className="stat-val" style={{ color: svc.errorRatePct > 1 ? 'var(--warn)' : undefined }}>
+                    <span className="stat-val tabular" style={{ color: svc.errorRatePct > 1 ? 'var(--warn)' : undefined }}>
                       {svc.errorRatePct.toFixed(1)}%
                     </span>
                   </div>
@@ -249,22 +315,22 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
         </div>
       )}
 
-      {modalOpen && (
+      {modalMounted && (
         <div
-          className="modal-backdrop"
+          className={`modal-backdrop ${modalClosing ? 'is-closing' : ''}`}
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-service-title"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setModalOpen(false);
+            if (e.target === e.currentTarget) closeModal();
           }}
         >
-          <div className="modal-panel">
+          <div className={`modal-panel ${modalClosing ? 'is-closing' : ''}`}>
             <div className="modal-head">
               <h3 id="add-service-title" className="modal-title">
                 {t.addService}
               </h3>
-              <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>
+              <button type="button" className="btn-ghost" onClick={closeModal}>
                 {t.modalClose}
               </button>
             </div>
@@ -276,6 +342,7 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
                     id="svc-name"
                     className="input"
                     required
+                    autoFocus
                     minLength={2}
                     maxLength={64}
                     value={name}
@@ -329,7 +396,7 @@ export function ServiceGrid({ services, lang, probingId, onProbe, onAdd, onDelet
               </div>
               {formError && <div className="form-error">{formError}</div>}
               <div className="modal-actions">
-                <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>
+                <button type="button" className="btn-ghost" onClick={closeModal}>
                   {t.cancel}
                 </button>
                 <button type="submit" className="btn-primary" disabled={submitting}>
