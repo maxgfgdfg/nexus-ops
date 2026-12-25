@@ -1,0 +1,9 @@
+{
+  "name": "@nexus-ops/shared",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    "./types": "./src/types.ts"
+  }
+}
