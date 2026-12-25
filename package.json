@@ -1,0 +1,18 @@
+{
+  "name": "nexus-ops",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Real-time service health and incident operations platform",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start:api": "node apps/api/src/server.ts",
+    "test:api": "node --test apps/api/tests/api.test.ts",
+    "dev:web": "npm --prefix apps/web run dev",
+    "build:web": "npm --prefix apps/web run build",
+    "install:web": "npm --prefix apps/web install --no-audit --no-fund",
+    "check": "npm run test:api && npm run build:web"
+  }
+}
