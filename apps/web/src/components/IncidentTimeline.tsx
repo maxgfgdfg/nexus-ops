@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type {
   CreateIncidentInput,
@@ -10,21 +10,31 @@ import type {
 } from '@shared/types';
 import { copy, formatClock, formatRelativeTime } from '../i18n';
 import type { Lang } from '../i18n';
+import { SegmentedControl } from './SegmentedControl';
 
 interface IncidentTimelineProps {
   incidents: Incident[];
   services: Service[];
   lang: Lang;
+  highlightedId: string | null;
   onCreate: (input: CreateIncidentInput) => Promise<void>;
-  onUpdate: (id: string, patch: UpdateIncidentInput) => Promise<void>;
+  onUpdate: (incident: Incident, patch: UpdateIncidentInput) => Promise<void>;
 }
 
 type IncFilter = 'all' | IncidentStatus;
 
-export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate }: IncidentTimelineProps) {
+export function IncidentTimeline({
+  incidents,
+  services,
+  lang,
+  highlightedId,
+  onCreate,
+  onUpdate,
+}: IncidentTimelineProps) {
   const t = copy[lang];
   const [filter, setFilter] = useState<IncFilter>('all');
-  const [modalOpen, setModalOpen] = useState(false);
+  const [modalMounted, setModalMounted] = useState(false);
+  const [modalClosing, setModalClosing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const [serviceId, setServiceId] = useState(services[0]?.id ?? '');
@@ -34,6 +44,38 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
   const [owner, setOwner] = useState('oncall');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const openModal = () => {
+    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+    setModalClosing(false);
+    setModalMounted(true);
+  };
+
+  const closeModal = useCallback(() => {
+    setModalClosing(true);
+    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = window.setTimeout(() => {
+      setModalMounted(false);
+      setModalClosing(false);
+      setFormError(null);
+    }, 170);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (highlightedId && filter !== 'all') {
+      const target = incidents.find((i) => i.id === highlightedId);
+      if (target && target.status !== filter) {
+        setFilter('all');
+      }
+    }
+  }, [highlightedId, filter, incidents]);
 
   useEffect(() => {
     if (!services.some((s) => s.id === serviceId)) {
@@ -42,13 +84,13 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
   }, [services, serviceId]);
 
   useEffect(() => {
-    if (!modalOpen) return;
+    if (!modalMounted) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModalOpen(false);
+      if (e.key === 'Escape') closeModal();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [modalOpen]);
+  }, [modalMounted, closeModal]);
 
   const counts = {
     all: incidents.length,
@@ -62,10 +104,10 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
   const statusText = (status: IncidentStatus) =>
     status === 'open' ? t.incOpen : status === 'acknowledged' ? t.incAcknowledged : t.incResolved;
 
-  const handleAction = async (id: string, patch: UpdateIncidentInput) => {
-    setBusyId(id);
+  const handleAction = async (inc: Incident, patch: UpdateIncidentInput) => {
+    setBusyId(inc.id);
     try {
-      await onUpdate(id, patch);
+      await onUpdate(inc, patch);
     } finally {
       setBusyId(null);
     }
@@ -91,7 +133,7 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
       setSummary('');
       setOwner('oncall');
       setSeverity('sev2');
-      setModalOpen(false);
+      closeModal();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : t.errGeneric);
     } finally {
@@ -117,26 +159,17 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
         </div>
 
         <div className="toolbar">
-          <div className="filter-group" role="tablist" aria-label="Incident status filter">
-            {filters.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={filter === item.id}
-                className={`filter-pill ${filter === item.id ? 'is-active' : ''}`}
-                onClick={() => setFilter(item.id)}
-              >
-                <span>{item.label}</span>
-                <span className="filter-count">{item.count}</span>
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            options={filters}
+            value={filter}
+            onChange={setFilter}
+            ariaLabel="Incident status filter"
+          />
           <button
             type="button"
             className="btn-primary"
             disabled={services.length === 0}
-            onClick={() => setModalOpen(true)}
+            onClick={openModal}
           >
             <span aria-hidden="true">+</span>
             <span>{t.reportIncident}</span>
@@ -145,15 +178,28 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
       </div>
 
       {visible.length === 0 ? (
-        <div className="empty-state">{t.noIncidentsMatch}</div>
+        <div className="empty-state">
+          <p>{t.noIncidentsMatch}</p>
+          {filter !== 'all' && (
+            <button type="button" className="btn-ghost" onClick={() => setFilter('all')}>
+              {t.clearFilters}
+            </button>
+          )}
+        </div>
       ) : (
         <div className="timeline">
-          {visible.map((inc) => {
+          {visible.map((inc, idx) => {
             const isBusy = busyId === inc.id;
+            const isHighlighted = highlightedId === inc.id;
             return (
-              <article key={inc.id} className="incident-item">
+              <article
+                id={`incident-${inc.id}`}
+                key={inc.id}
+                className={`incident-item ${isHighlighted ? 'is-highlighted' : ''}`}
+                style={{ animationDelay: `${Math.min(idx, 6) * 32}ms` }}
+              >
                 <span
-                  className={`incident-dot ${inc.status === 'resolved' ? 'is-resolved' : `is-${inc.severity}`}`}
+                  className={`incident-node ${inc.status === 'resolved' ? 'is-resolved' : `is-${inc.severity}`}`}
                   aria-hidden="true"
                 />
                 <div className="incident-head">
@@ -163,7 +209,7 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
                     <span className="region-chip">{inc.serviceName}</span>
                     <span className={`inc-status is-${inc.status}`}>{statusText(inc.status)}</span>
                   </div>
-                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  <span className="mono incident-owner">
                     {t.owner}: {inc.owner}
                   </span>
                 </div>
@@ -194,7 +240,7 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
                         type="button"
                         className="btn-ghost is-warn"
                         disabled={isBusy}
-                        onClick={() => void handleAction(inc.id, { status: 'acknowledged' })}
+                        onClick={() => void handleAction(inc, { status: 'acknowledged' })}
                       >
                         {t.acknowledge}
                       </button>
@@ -204,7 +250,7 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
                         type="button"
                         className="btn-ghost is-ok"
                         disabled={isBusy}
-                        onClick={() => void handleAction(inc.id, { status: 'resolved' })}
+                        onClick={() => void handleAction(inc, { status: 'resolved' })}
                       >
                         {t.resolve}
                       </button>
@@ -213,7 +259,7 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
                         type="button"
                         className="btn-ghost"
                         disabled={isBusy}
-                        onClick={() => void handleAction(inc.id, { status: 'open' })}
+                        onClick={() => void handleAction(inc, { status: 'open' })}
                       >
                         {t.reopen}
                       </button>
@@ -226,22 +272,22 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
         </div>
       )}
 
-      {modalOpen && (
+      {modalMounted && (
         <div
-          className="modal-backdrop"
+          className={`modal-backdrop ${modalClosing ? 'is-closing' : ''}`}
           role="dialog"
           aria-modal="true"
           aria-labelledby="create-inc-title"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setModalOpen(false);
+            if (e.target === e.currentTarget) closeModal();
           }}
         >
-          <div className="modal-panel">
+          <div className={`modal-panel ${modalClosing ? 'is-closing' : ''}`}>
             <div className="modal-head">
               <h3 id="create-inc-title" className="modal-title">
                 {t.reportIncident}
               </h3>
-              <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>
+              <button type="button" className="btn-ghost" onClick={closeModal}>
                 {t.modalClose}
               </button>
             </div>
@@ -282,6 +328,7 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
                   id="inc-title"
                   className="input"
                   required
+                  autoFocus
                   minLength={3}
                   maxLength={120}
                   value={title}
@@ -312,7 +359,7 @@ export function IncidentTimeline({ incidents, services, lang, onCreate, onUpdate
               </div>
               {formError && <div className="form-error">{formError}</div>}
               <div className="modal-actions">
-                <button type="button" className="btn-ghost" onClick={() => setModalOpen(false)}>
+                <button type="button" className="btn-ghost" onClick={closeModal}>
                   {t.cancel}
                 </button>
                 <button type="submit" className="btn-primary" disabled={submitting}>
